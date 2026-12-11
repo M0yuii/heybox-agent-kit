@@ -73,10 +73,11 @@ export async function apply(ctx: any) {
         result = {
           ok: Boolean(res.ok),
           closed: Boolean(res.closed),
+          unverified: Boolean(res.unverified),
           method: res.method,
           message: res.ok
             ? (res.closed ? '本实例浏览器已关闭' : (res.message || '当前没有由本实例打开的浏览器'))
-            : `关闭失败：${res.error || '未知错误'}`,
+            : `尚未确认关闭，可重试（${res.error || '未知错误'}）`,
           error: res.error || null,
         }
       } else {
@@ -122,9 +123,14 @@ export async function apply(ctx: any) {
     },
   })
 
-  // 停用/卸载时等待异步清理真正完成
+  // 停用/卸载时等待异步清理真正完成；失败或无法核实归属时记录告警，不静默吞掉
   ctx.effect?.(() => async () => {
     const { flow } = await loadCore()
-    await flow.closeHot()
+    const res = await flow.closeHot()
+    if (!res.ok) {
+      const msg = `[heybox] 停用清理尚未确认关闭热浏览器：${res.error || '未知错误'}`
+      if (typeof ctx.logger?.warn === 'function') ctx.logger.warn(msg)
+      else console.warn(msg)
+    }
   })
 }

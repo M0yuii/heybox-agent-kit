@@ -1,5 +1,5 @@
 id: heybox
 name: Heybox (小黑盒)
-version: 1.0.3
+version: 1.0.4
 description: 基于零依赖 Edge CDP 的小黑盒浏览器互动插件（读帖、评论、状态查询），适用于 WhaleLife Agent。
 entry: ./index.ts

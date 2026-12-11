@@ -514,35 +514,57 @@ export function listEdgeProcesses() {
           // 两条路都失败 → 抛错，绝不假装「没有进程」
           return reject(new Error('查不到 msedge 进程：' + String(err2.message || err2).slice(0, 120)))
         }
+        const trimmed = String(stdout2 || '').trim()
+        if (!trimmed) return resolve([])
         try {
-          const j = JSON.parse(stdout2 || '[]')
+          const j = JSON.parse(trimmed)
           const arr = Array.isArray(j) ? j : [j]
           resolve(arr.filter(Boolean))
-        } catch {
-          resolve([])
+        } catch (parseErr) {
+          reject(new Error('解析 msedge 进程列表失败：' + String((parseErr && parseErr.message) || parseErr).slice(0, 120)))
         }
       })
     })
   })
 }
 
+/**
+ * 检查本实例 Edge 进程状态（三态）：
+ * - 'running'    : 明确命中归属（instanceId 或 pid + 精确 userDataDir）
+ * - 'unverified' : 目标 pid 仍在进程列表中，但命令行缺失/无法核实归属（绝不当成已退出，也不误杀）
+ * - 'exited'     : 既无归属进程，目标 pid 也已不在进程列表中
+ */
+export async function checkOwnedEdgeStatus({ userDataDir, pid, instanceId } = {}, deps = {}) {
+  if (!pid && !instanceId) return 'exited'
+  const listFn = typeof deps.listEdgeProcesses === 'function' ? deps.listEdgeProcesses : listEdgeProcesses
+  const procs = await listFn()
+  if (procs.some((p) => isOwnedEdgeProcess(p, { userDataDir, pid, instanceId }))) {
+    return 'running'
+  }
+  if (pid && procs.some((p) => Number(p && p.ProcessId) === Number(pid))) {
+    return 'unverified'
+  }
+  return 'exited'
+}
+
 /** 本实例启动的 Edge 进程是否仍在运行 */
-export async function isOwnedEdgeRunning({ userDataDir, pid, instanceId } = {}) {
-  if (!pid && !instanceId) return false
-  const procs = await listEdgeProcesses()
-  return procs.some((p) => isOwnedEdgeProcess(p, { userDataDir, pid, instanceId }))
+export async function isOwnedEdgeRunning({ userDataDir, pid, instanceId } = {}, deps = {}) {
+  return (await checkOwnedEdgeStatus({ userDataDir, pid, instanceId }, deps)) === 'running'
 }
 
 /**
  * 优雅关闭：优先 Browser.close；超时才兜底 taskkill，
  * 且严格只关闭确认属于本实例（instanceId / pid + 精确 userDataDir）的进程。
- * 等待真正退出后再返回，失败或无法确认时如实返回 ok: false。
+ * 将「无法核实进程归属（unverified）」与「已退出（exited）」严格区分：
+ * - unverified 时不误杀、不返回成功，保留窗口并提示「尚未确认关闭，可重试」
+ * - 只有确认进程已退出（exited）才返回 ok: true, closed: true
  */
-export async function closeEdge({ browserCdp, userDataDir, pid, instanceId, timeoutMs = 12000 }) {
-  const result = { ok: false, closed: false, method: 'none', killedPids: [], error: null }
+export async function closeEdge({ browserCdp, userDataDir, pid, instanceId, timeoutMs = 12000 }, deps = {}) {
+  const result = { ok: false, closed: false, unverified: false, method: 'none', killedPids: [], error: null }
   if (!browserCdp && !pid && !instanceId) {
     return { ...result, ok: true, closed: false, method: 'none' }
   }
+  const killFn = typeof deps.killOwnedEdge === 'function' ? deps.killOwnedEdge : killOwnedEdge
   try {
     if (browserCdp) {
       await browserCdp.send('Browser.close', {}, 4000)
@@ -555,8 +577,19 @@ export async function closeEdge({ browserCdp, userDataDir, pid, instanceId, time
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     try {
-      if (!(await isOwnedEdgeRunning({ userDataDir, pid, instanceId }))) {
-        return { ...result, ok: true, closed: true, error: null }
+      const st = await checkOwnedEdgeStatus({ userDataDir, pid, instanceId }, deps)
+      if (st === 'exited') {
+        return { ...result, ok: true, closed: true, unverified: false, error: null }
+      }
+      if (st === 'unverified') {
+        return {
+          ...result,
+          ok: false,
+          closed: false,
+          unverified: true,
+          method: 'unverified',
+          error: '无法确认进程归属，尚未确认关闭，可重试',
+        }
       }
     } catch (e) {
       result.error = String((e && e.message) || e)
@@ -567,18 +600,34 @@ export async function closeEdge({ browserCdp, userDataDir, pid, instanceId, time
 
   // 兜底：仅杀确认属于本实例的进程
   try {
-    const victims = await killOwnedEdge({ userDataDir, pid, instanceId })
+    const victims = await killFn({ userDataDir, pid, instanceId })
     if (victims.length) {
       result.killedPids = victims
       result.method = 'taskkill'
     }
-    const stillRunning = await isOwnedEdgeRunning({ userDataDir, pid, instanceId })
-    if (!stillRunning) {
-      return { ...result, ok: true, closed: true, error: null }
+    const finalStatus = await checkOwnedEdgeStatus({ userDataDir, pid, instanceId }, deps)
+    if (finalStatus === 'exited') {
+      return { ...result, ok: true, closed: true, unverified: false, error: null }
     }
-    return { ...result, ok: false, closed: false, error: '无法确认本实例 Edge 进程已退出（或归属无法核实），已保留窗口以便重试' }
+    if (finalStatus === 'unverified') {
+      return {
+        ...result,
+        ok: false,
+        closed: false,
+        unverified: true,
+        method: 'unverified',
+        error: '无法确认进程归属，尚未确认关闭，可重试',
+      }
+    }
+    return {
+      ...result,
+      ok: false,
+      closed: false,
+      unverified: false,
+      error: '浏览器进程仍在运行，尚未确认关闭，可重试',
+    }
   } catch (e) {
-    return { ...result, ok: false, closed: false, error: String((e && e.message) || e) }
+    return { ...result, ok: false, closed: false, unverified: false, error: String((e && e.message) || e) }
   }
 }
 

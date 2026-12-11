@@ -130,7 +130,7 @@ export async function tryCaptchaCleared() {
     //   验证码点完了，但因为 591 < 800，这函数一直返回「还没点完」，
     //   于是热窗口永远挂在 holdCaptcha 状态，谁也别想再用浏览器。
     //   改成结构判据：正文容器在 / 编辑器在，就是页面正常了。
-    const st2 = await cdp.eval(DETAIL_LOADED_JS)
+    const st2 = await hot.cdp.eval(DETAIL_LOADED_JS)
     const ok = Boolean(st2 && st2.ok) && !st.pageCaptcha
     if (!ok) return { held: true, cleared: false }
 
@@ -183,9 +183,10 @@ export async function closeHot(deps = {}) {
     return {
       ok: false,
       closed: false,
+      unverified: Boolean(r && r.unverified),
       method: (r && r.method) || 'error',
       killedPids: (r && r.killedPids) || [],
-      error: (r && r.error) || '浏览器未能确认关闭，已保留会话记录以便重试',
+      error: (r && r.error) || '浏览器尚未确认关闭，已保留会话记录，可重试',
     }
   } catch (e) {
     // 异常时同样保留 hot 以便重试
