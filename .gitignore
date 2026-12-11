@@ -1,0 +1,17 @@
+# Runtime data, browser profiles, cookies & logs
+data/
+browser-profile/
+*.log
+.env
+.env.local
+cookie.txt
+cooldown.json
+daily-quota.json
+pacing.json
+browser.lock
+
+# Dependencies & OS files
+node_modules/
+.DS_Store
+Thumbs.db
+*.bak
