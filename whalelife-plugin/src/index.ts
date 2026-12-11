@@ -17,11 +17,12 @@ async function loadCore() {
   return { flow, state }
 }
 
-export default function registerHeyboxPlugin(api: any) {
-  api.registerTool({
+export async function apply(ctx: any) {
+  ctx.tools.register({
     name: 'heybox',
+    origin: { platform: '小黑盒', action: '浏览或互动小黑盒' },
     description: '小黑盒浏览器互动工具：支持 status（查冷却与状态）、feed（刷推荐）、search（搜帖子）、read（读帖与热评）、comment（发主评或回复楼中楼）、close（关闭热会话浏览器）。',
-    parameters: {
+    schema: {
       type: 'object',
       properties: {
         action: {
@@ -39,40 +40,38 @@ export default function registerHeyboxPlugin(api: any) {
         reply_to_content: { type: 'string', description: '可选：被回复评论片段' },
       },
       required: ['action'],
+      additionalProperties: false,
     },
-    async execute(args: any) {
+    async run(args: any) {
       const { flow, state } = await loadCore()
       const action = String(args?.action || 'status')
+      let result: any
       if (action === 'status') {
-        return {
+        result = {
           ok: true,
           dataDir: state.HEYBOX_DIR,
           profileDir: state.PROFILE_DIR,
           cooldown: state.getCooldown(),
           hot: flow.hotState(),
         }
-      }
-      if (action === 'feed') {
-        return await flow.runFeedFlow({
+      } else if (action === 'feed') {
+        result = await flow.runFeedFlow({
           limit: Number(args?.limit || 10),
           profileDir: state.PROFILE_DIR,
         })
-      }
-      if (action === 'search') {
-        return await flow.runSearchFlow({
+      } else if (action === 'search') {
+        result = await flow.runSearchFlow({
           keyword: String(args?.keyword || ''),
           limit: Number(args?.limit || 10),
           profileDir: state.PROFILE_DIR,
         })
-      }
-      if (action === 'read') {
-        return await flow.runReadFlow({
+      } else if (action === 'read') {
+        result = await flow.runReadFlow({
           postId: String(args?.post_id || ''),
           wantComments: args?.want_comments !== false,
           profileDir: state.PROFILE_DIR,
         })
-      }
-      if (action === 'comment') {
+      } else if (action === 'comment') {
         const replyTo = (args?.reply_to_comment_id || args?.reply_to_author || args?.reply_to_content)
           ? {
               commentId: args?.reply_to_comment_id ? String(args.reply_to_comment_id) : undefined,
@@ -80,18 +79,23 @@ export default function registerHeyboxPlugin(api: any) {
               content: args?.reply_to_content ? String(args.reply_to_content) : undefined,
             }
           : null
-        return await flow.runCommentFlow({
+        result = await flow.runCommentFlow({
           postId: String(args?.post_id || ''),
           text: String(args?.content || ''),
           profileDir: state.PROFILE_DIR,
           replyTo,
         })
-      }
-      if (action === 'close') {
+      } else if (action === 'close') {
         await flow.closeHot()
-        return { ok: true, message: '浏览器已安全关闭' }
+        result = { ok: true, message: '浏览器已安全关闭' }
+      } else {
+        result = { ok: false, error: `未知 action: ${action}` }
       }
-      return { ok: false, error: `未知 action: ${action}` }
+      return JSON.stringify(result, null, 2)
     },
+  })
+
+  ctx.effect?.(() => () => {
+    loadCore().then(({ flow }) => flow.closeHot?.()).catch(() => {})
   })
 }

@@ -1,1 +1,1 @@
-export { default } from './src/index.ts'
+export { apply } from './src/index.ts'

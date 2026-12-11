@@ -1,6 +1,6 @@
 {
   "name": "heybox-agent-kit",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Zero-dependency Heybox (小黑盒) browser automation kit for AI Agents — supports both MCP Server (Antigravity / Claude / Cursor) and WhaleLife Plugin.",
   "type": "module",
   "license": "MIT",
