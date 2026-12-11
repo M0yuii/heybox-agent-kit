@@ -156,28 +156,39 @@ export function hotState() {
   }
 }
 
-/** 关掉热浏览器（等待本实例进程真正退出，失败如实返回） */
-export async function closeHot() {
+/** 关掉热浏览器（确认退出后才清除实例记录；失败或仍待确认时保留 hot 以便重试） */
+export async function closeHot(deps = {}) {
   if (!hot) return { ok: true, closed: false, method: 'none', message: '当前没有由本实例打开的热浏览器' }
   const h = hot
-  hot = null
+  const doClose = typeof deps.closeEdge === 'function' ? deps.closeEdge : closeEdge
   try {
-    const r = await closeEdge({
+    const r = await doClose({
       browserCdp: h.browserCdp,
       userDataDir: h.userDataDir,
       pid: h.pid,
       instanceId: h.instanceId,
     })
-    try { h.cdp.close(); h.browserCdp.close() } catch {}
+    if (r && r.ok && r.closed) {
+      hot = null
+      try { h.cdp.close(); h.browserCdp.close() } catch {}
+      return {
+        ok: true,
+        closed: true,
+        method: r.method,
+        killedPids: r.killedPids || [],
+        error: null,
+      }
+    }
+    // 关闭失败或仍待确认：保留 hot 状态以便用户再次重试
     return {
-      ok: Boolean(r.ok),
-      closed: Boolean(r.closed),
-      method: r.method,
-      killedPids: r.killedPids || [],
-      error: r.error || null,
+      ok: false,
+      closed: false,
+      method: (r && r.method) || 'error',
+      killedPids: (r && r.killedPids) || [],
+      error: (r && r.error) || '浏览器未能确认关闭，已保留会话记录以便重试',
     }
   } catch (e) {
-    try { h.cdp.close(); h.browserCdp.close() } catch {}
+    // 异常时同样保留 hot 以便重试
     return { ok: false, closed: false, method: 'error', error: String((e && e.message) || e) }
   }
 }

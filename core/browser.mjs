@@ -266,7 +266,7 @@ export function extractUserDataDir(cmdLine) {
   return normPathForMatch(m[1] || m[2] || '')
 }
 
-/** 判断某条进程记录是否明确属于本实例启动的 Edge */
+/** 判断某条进程记录是否明确属于本实例启动的 Edge（无法核实归属时一律返回 false） */
 export function isOwnedEdgeProcess(proc, { userDataDir, pid, instanceId } = {}) {
   if (!proc) return false
   const cmd = String(proc.CommandLine || '')
@@ -275,8 +275,8 @@ export function isOwnedEdgeProcess(proc, { userDataDir, pid, instanceId } = {}) 
   }
   const targetDir = userDataDir ? normPathForMatch(path.resolve(userDataDir)) : null
   const procDir = extractUserDataDir(cmd)
+  if (!targetDir || !procDir) return false
   if (pid && Number(proc.ProcessId) === Number(pid)) {
-    if (!targetDir || !procDir) return true
     return procDir === targetDir
   }
   return false
@@ -576,7 +576,7 @@ export async function closeEdge({ browserCdp, userDataDir, pid, instanceId, time
     if (!stillRunning) {
       return { ...result, ok: true, closed: true, error: null }
     }
-    return { ...result, ok: false, closed: false, error: '本实例 Edge 进程在兜底清理后仍未退出' }
+    return { ...result, ok: false, closed: false, error: '无法确认本实例 Edge 进程已退出（或归属无法核实），已保留窗口以便重试' }
   } catch (e) {
     return { ...result, ok: false, closed: false, error: String((e && e.message) || e) }
   }
