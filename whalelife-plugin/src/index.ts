@@ -2,11 +2,14 @@
  * heybox-agent-kit — 通用 WhaleLife 插件入口
  * 零硬编码路径，数据目录通过环境变量 HEYBOX_DATA_DIR / HEYBOX_PROFILE_DIR 控制。
  */
+import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const coreDir = path.resolve(__dirname, '..', '..', 'core')
+const bundledCoreDir = path.resolve(__dirname, '..', 'core')
+const repoCoreDir = path.resolve(__dirname, '..', '..', 'core')
+const coreDir = fs.existsSync(bundledCoreDir) ? bundledCoreDir : repoCoreDir
 
 async function loadCore() {
   const flow = await import(pathToFileURL(path.join(coreDir, 'comment-flow.mjs')).href)
