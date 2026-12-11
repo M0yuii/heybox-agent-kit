@@ -156,17 +156,29 @@ export function hotState() {
   }
 }
 
-/** 关掉热浏览器 */
+/** 关掉热浏览器（等待本实例进程真正退出，失败如实返回） */
 export async function closeHot() {
-  if (!hot) return { closed: false }
+  if (!hot) return { ok: true, closed: false, method: 'none', message: '当前没有由本实例打开的热浏览器' }
   const h = hot
   hot = null
   try {
-    const r = await closeEdge({ browserCdp: h.browserCdp, userDataDir: h.userDataDir, pid: h.pid })
+    const r = await closeEdge({
+      browserCdp: h.browserCdp,
+      userDataDir: h.userDataDir,
+      pid: h.pid,
+      instanceId: h.instanceId,
+    })
     try { h.cdp.close(); h.browserCdp.close() } catch {}
-    return { closed: true, method: r.method }
-  } catch {
-    return { closed: true, method: 'error' }
+    return {
+      ok: Boolean(r.ok),
+      closed: Boolean(r.closed),
+      method: r.method,
+      killedPids: r.killedPids || [],
+      error: r.error || null,
+    }
+  } catch (e) {
+    try { h.cdp.close(); h.browserCdp.close() } catch {}
+    return { ok: false, closed: false, method: 'error', error: String((e && e.message) || e) }
   }
 }
 
@@ -344,7 +356,7 @@ async function ensureBrowser({ profileDir, forceNew = false, log = () => {} }) {
     } catch {}
   }
   if (!page) {
-    try { await closeEdge({ browserCdp, userDataDir: profileDir, pid: L.pid }) } catch {}
+    try { await closeEdge({ browserCdp, userDataDir: profileDir, pid: L.pid, instanceId: L.instanceId }) } catch {}
     throw new Error('拿不到页面目标')
   }
 
@@ -367,6 +379,7 @@ async function ensureBrowser({ profileDir, forceNew = false, log = () => {} }) {
     cdp,
     browserCdp,
     pid: L.pid,
+    instanceId: L.instanceId,
     port: L.port,
     userDataDir: profileDir,
     openedAt: Date.now(),

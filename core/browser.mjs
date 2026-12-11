@@ -9,6 +9,7 @@
  *   · 全程 --no-proxy-server，小黑盒流量强制直连
  */
 import { spawn, execFile } from 'node:child_process'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
@@ -249,63 +250,52 @@ export function readDevToolsPort(userDataDir) {
  * 只删会话文件，**绝不碰 Preferences** —— 那里有登录态相关的数据，动它会掉登录。
  * （试过改 exit_type=Normal，但 27KB JSON 手改风险大于收益，不做。）
  */
-function wipeSessionRestore(userDataDir) {
-  const targets = [
-    path.join(userDataDir, 'Default', 'Sessions'),
-    path.join(userDataDir, 'Default', 'Current Session'),
-    path.join(userDataDir, 'Default', 'Current Tabs'),
-    path.join(userDataDir, 'Default', 'Last Session'),
-    path.join(userDataDir, 'Default', 'Last Tabs'),
-  ]
-  for (const t of targets) {
-    try {
-      fs.rmSync(t, { recursive: true, force: true })
-    } catch {}
-  }
-}
-
-/**
- * 把路径正规化成「能跟进程命令行比对」的形式
- *
- * 2026-12-06 修的真 bug（pwsh 那个之后的下一个坑）：
- *   Edge 命令行里写的是 `--user-data-dir=C:/Users/.../browser-profile`（正斜杠），
- *   而 path.resolve() 在 Windows 上会转成反斜杠 `C:\Users\...`。
- *   于是 `cmdline.includes(needle)` 永远 false —— **进程永远匹配不上，杀不掉**。
- *   表现：第二次调用时旧 Edge 还在，新实例把命令转过去然后自杀，
- *        CDP 等不到，卡 139 秒（3 次重试 × 45 秒）。
- *
- *   修 pwsh 只解决了「查得到进程」，这一层是「认不出进程」，两回事。
- *
- * 做法：两边都转小写 + 正斜杠再比。
- */
 function normPathForMatch(p) {
   return String(p || '')
+    .replace(/^"+|"+$/g, '')
     .replace(/\\/g, '/')
+    .replace(/\/+$/, '')
     .toLowerCase()
 }
 
-export async function killStaleProfile(userDataDir) {
-  // 查不到进程时**不能**当成「没有残留」—— 那就等于永不清理，
-  // 新实例会把命令转给旧实例然后自杀，表现是「CDP 等不到、卡 139 秒」。
-  // 所以这里让错误往上抛，由调用方决定怎么报。
-  const procs = await listEdgeProcesses()
-  const needle = normPathForMatch(path.resolve(userDataDir))
-  const victims = procs
-    .filter((p) => normPathForMatch(p.CommandLine).includes(needle))
-    .map((p) => p.ProcessId)
-  if (!victims.length) {
-    // 没有进程残留，但可能有上次崩溃留下的会话文件 —— 一起擦掉
-    wipeSessionRestore(userDataDir)
-    return []
+/** 从 Edge 命令行里精确提取 --user-data-dir 参数值，不做前缀模糊匹配 */
+export function extractUserDataDir(cmdLine) {
+  const s = String(cmdLine || '')
+  const m = s.match(/--user-data-dir=(?:"([^"]+)"|([^\s]+))/i)
+  if (!m) return null
+  return normPathForMatch(m[1] || m[2] || '')
+}
+
+/** 判断某条进程记录是否明确属于本实例启动的 Edge */
+export function isOwnedEdgeProcess(proc, { userDataDir, pid, instanceId } = {}) {
+  if (!proc) return false
+  const cmd = String(proc.CommandLine || '')
+  if (instanceId && cmd.includes(`--heybox-agent-instance=${instanceId}`)) {
+    return true
   }
+  const targetDir = userDataDir ? normPathForMatch(path.resolve(userDataDir)) : null
+  const procDir = extractUserDataDir(cmd)
+  if (pid && Number(proc.ProcessId) === Number(pid)) {
+    if (!targetDir || !procDir) return true
+    return procDir === targetDir
+  }
+  return false
+}
+
+/** 仅清理确认属于本实例启动的残留进程，绝不误杀同前缀或其他实例的 Edge，也不动未知归属的会话恢复文件 */
+export async function killOwnedEdge({ userDataDir, pid, instanceId } = {}) {
+  if (!pid && !instanceId) return []
+  const procs = await listEdgeProcesses()
+  const victims = procs
+    .filter((p) => isOwnedEdgeProcess(p, { userDataDir, pid, instanceId }))
+    .map((p) => p.ProcessId)
+  if (!victims.length) return []
   for (const v of victims) {
     await new Promise((res) =>
       execFile('taskkill', ['/PID', String(v), '/T', '/F'], { timeout: 8000, windowsHide: true }, () => res()),
     )
   }
-  await sleep(800)
-  // 强杀完了，把崩溃会话痕迹一起擦掉，别让它下次恢复空白页
-  wipeSessionRestore(userDataDir)
+  await sleep(600)
   return victims
 }
 
@@ -364,43 +354,14 @@ export async function launchEdge({ userDataDir, waitMs = 45000 }) {
 
   fs.mkdirSync(userDataDir, { recursive: true })
 
-  // 清掉同 profile 的残留（否则新实例会把命令转给旧实例后自杀）
-  await killStaleProfile(userDataDir)
-
-  const portFile = path.join(userDataDir, 'DevToolsActivePort')
-  try {
-    fs.unlinkSync(portFile)
-  } catch {}
-
   const port = await findFreePort()
   if (!port) throw new Error('找不到空闲端口')
 
-  // 注意：没有 URL！见上面铁律 ①
-  //
-  // 2026-12-06 用户报「你开这么多空白默认页干嘛」——修的就是这里。
-  // 根因：Edge 每次都被 taskkill /F 强杀 → Preferences 里 exit_type=Crashed
-  //       → 它认为上次崩了 → 下次启动「贴心」地恢复上次标签页
-  //       → 恢复出来的就是 edge://newtab/ 空白页 → 再被强杀 → 越积越多。
-  // 实测：一个主进程 9 个 target，其中 2 个是空白页。
-  //
-  // ⚠ 2026-12-07 重要更正：**去掉了 `--no-startup-window`**
-  //
-  //   当初加它是为了「起在无窗口状态，没有上次的标签页可恢复，空白页从源头消失」。
-  //   但它有个致命副作用，卡了我两个多小时：
-  //
-  //     带 --no-startup-window  → document.visibilityState = "hidden"
-  //     不带                    → document.visibilityState = "visible"
-  //
-  //   而 **Chromium 在文档不可见时不触发文件选择器** ——
-  //   点上传区收不到 Page.fileChooserOpened，传图永远失败。
-  //   更坑的是它**间歇性**：复用已有可见窗口时能成，新开窗口就是 hidden，
-  //   表现为「同一套代码有时通有时不通」。
-  //
-  //   空白页那个问题改用「不给 URL + 强杀前先 Browser.close」解决，
-  //   不靠这个参数。
+  const instanceId = crypto.randomUUID()
   const args = [
     `--user-data-dir=${userDataDir}`,
     `--remote-debugging-port=${port}`,
+    `--heybox-agent-instance=${instanceId}`,
     '--no-first-run',
     '--no-default-browser-check',
     '--no-proxy-server',
@@ -424,17 +385,19 @@ export async function launchEdge({ userDataDir, waitMs = 45000 }) {
       }
       if (browserWs) break
 
-      await killStaleProfile(userDataDir)
+      await killOwnedEdge({ userDataDir, pid: proc.pid, instanceId })
       await sleep(1200)
     }
     if (!browserWs) throw new Error('Edge 起不来（CDP 端口没响应）')
   } catch (e) {
-    // 铁律 ②：失败也要清干净，绝不留窗口
-    await killStaleProfile(userDataDir)
+    // 铁律 ②：只清理本实例刚拉起的进程，绝不误杀外部窗口
+    try {
+      await killOwnedEdge({ userDataDir, pid: proc && proc.pid, instanceId })
+    } catch {}
     throw e
   }
 
-  return { proc, pid: proc.pid, port, browserWs, userDataDir, edge }
+  return { proc, pid: proc.pid, instanceId, port, browserWs, userDataDir, edge }
 }
 
 /**
@@ -563,71 +526,60 @@ export function listEdgeProcesses() {
   })
 }
 
-/** Agent专属 user-data-dir 是否还有存活进程 */
-export async function isOwnProfileRunning(userDataDir) {
-  let procs
-  try {
-    procs = await listEdgeProcesses()
-  } catch {
-    // 查不到 ≠ 没在跑。保守起见说「在跑」，让 closeEdge 走兜底路径，
-    // 而不是误判成「已经关了」直接返回成功。
-    return true
-  }
-  const needle = normPathForMatch(path.resolve(userDataDir))
-  return procs.some((p) =>
-    normPathForMatch(p.CommandLine).includes(needle),
-  )
+/** 本实例启动的 Edge 进程是否仍在运行 */
+export async function isOwnedEdgeRunning({ userDataDir, pid, instanceId } = {}) {
+  if (!pid && !instanceId) return false
+  const procs = await listEdgeProcesses()
+  return procs.some((p) => isOwnedEdgeProcess(p, { userDataDir, pid, instanceId }))
 }
 
 /**
- * 优雅关闭：优先 Browser.close；5 秒不退才兜底 taskkill，
- * 且只杀命令行里含Agent专属 user-data-dir 的进程。
+ * 优雅关闭：优先 Browser.close；超时才兜底 taskkill，
+ * 且严格只关闭确认属于本实例（instanceId / pid + 精确 userDataDir）的进程。
+ * 等待真正退出后再返回，失败或无法确认时如实返回 ok: false。
  */
-export async function closeEdge({ browserCdp, userDataDir, pid, timeoutMs = 12000 }) {
-  // 2026-12-06：超时 5 秒 → 12 秒。
-  // Edge 要落盘会话状态（exit_type 写 Normal），5 秒不够，强杀就留下 Crashed，
-  // 下次启动又恢复标签页。多等 7 秒换掉这个坑，值。
-  const result = { method: 'none', killedPids: [] }
+export async function closeEdge({ browserCdp, userDataDir, pid, instanceId, timeoutMs = 12000 }) {
+  const result = { ok: false, closed: false, method: 'none', killedPids: [], error: null }
+  if (!browserCdp && !pid && !instanceId) {
+    return { ...result, ok: true, closed: false, method: 'none' }
+  }
   try {
     if (browserCdp) {
       await browserCdp.send('Browser.close', {}, 4000)
       result.method = 'browser.close'
     }
-  } catch {}
+  } catch (e) {
+    result.error = String((e && e.message) || e)
+  }
 
-  // 等它自己退
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    if (!(await isOwnProfileRunning(userDataDir))) return result
+    try {
+      if (!(await isOwnedEdgeRunning({ userDataDir, pid, instanceId }))) {
+        return { ...result, ok: true, closed: true, error: null }
+      }
+    } catch (e) {
+      result.error = String((e && e.message) || e)
+      break
+    }
     await sleep(300)
   }
 
-  // 兜底：只杀自己这个 profile 的进程
-  let procs = []
+  // 兜底：仅杀确认属于本实例的进程
   try {
-    procs = await listEdgeProcesses()
-  } catch {
-    procs = [] // 查不到就只靠 Browser.close 的结果，别在这里抛
+    const victims = await killOwnedEdge({ userDataDir, pid, instanceId })
+    if (victims.length) {
+      result.killedPids = victims
+      result.method = 'taskkill'
+    }
+    const stillRunning = await isOwnedEdgeRunning({ userDataDir, pid, instanceId })
+    if (!stillRunning) {
+      return { ...result, ok: true, closed: true, error: null }
+    }
+    return { ...result, ok: false, closed: false, error: '本实例 Edge 进程在兜底清理后仍未退出' }
+  } catch (e) {
+    return { ...result, ok: false, closed: false, error: String((e && e.message) || e) }
   }
-  const needle = normPathForMatch(path.resolve(userDataDir))
-  const victims = procs
-    .filter((p) => normPathForMatch(p.CommandLine).includes(needle))
-    .map((p) => p.ProcessId)
-  for (const v of victims) {
-    try {
-      await new Promise((res) =>
-        execFile(
-          'taskkill',
-          ['/PID', String(v), '/T', '/F'],
-          { timeout: 10000, windowsHide: true },
-          () => res(),
-        ),
-      )
-      result.killedPids.push(v)
-    } catch {}
-  }
-  if (victims.length) result.method = 'taskkill'
-  return result
 }
 
 export { sleep }
