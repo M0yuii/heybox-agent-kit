@@ -322,7 +322,11 @@ async function scrollScreen(cdp) {
  *
  * 注意：launchEdge 不带 URL（见那边的铁律 ①），所以这里负责导航到首页。
  */
-async function ensureBrowser({ profileDir, forceNew = false, log = () => {} }) {
+export async function ensureBrowser({ profileDir, forceNew = false, log = () => {} }, deps = {}) {
+  const closeHotFn = typeof deps.closeHot === 'function' ? deps.closeHot : closeHot
+  const launchEdgeFn = typeof deps.launchEdge === 'function' ? deps.launchEdge : launchEdge
+  const probeCdpFn = typeof deps.probeCdp === 'function' ? deps.probeCdp : probeCdp
+
   if (!forceNew && hot) {
     const age = Date.now() - hot.openedAt
     // 挂着验证码的窗口用长窗口（10 分钟），正常热窗口仍 60 秒。
@@ -333,7 +337,7 @@ async function ensureBrowser({ profileDir, forceNew = false, log = () => {} }) {
       // 不要用 listEdgeProcesses()：它要起子进程查 WMI，慢且可能失败，
       // 会被误判成「进程没了」然后白开一个新浏览器
       // ——实测就是这个 bug 导致 feed 抓到的帖子在 read 时全没了（首页被重新加载）。
-      const alive = await probeCdp(hot.port, 2000)
+      const alive = await probeCdpFn(hot.port, 2000)
       log(
         `ensureBrowser: hot age=${age}ms limit=${limit}ms hold=${Boolean(hot.holdCaptcha)} cdpAlive=${Boolean(alive)}`,
       )
@@ -349,12 +353,21 @@ async function ensureBrowser({ profileDir, forceNew = false, log = () => {} }) {
     } else {
       log(`ensureBrowser: hot expired age=${age}ms limit=${limit}ms hold=${Boolean(hot.holdCaptcha)}`)
     }
-    await closeHot()
+  }
+
+  // 只要还存在上一个热窗口，启动新窗口前必须确认旧窗口已真正关闭；
+  // 若仍待确认/关闭失败，保留原 hot 会话、暂缓本次启动并向用户返回重试提示，绝不复用同一资料目录硬起新 Edge。
+  if (hot) {
+    const closeRes = await closeHotFn()
+    if (!closeRes || !closeRes.ok) {
+      const msg = (closeRes && closeRes.error) || '上一个浏览器窗口尚未确认关闭，已保留原会话，可重试'
+      throw new Error(`暂缓启动新浏览器：${msg}`)
+    }
   }
 
   log('ensureBrowser: launching NEW browser')
 
-  const L = await launchEdge({ userDataDir: profileDir, waitMs: 45000 })
+  const L = await launchEdgeFn({ userDataDir: profileDir, waitMs: 45000 })
   const browserCdp = new Cdp(L.browserWs)
   await browserCdp.connect()
 
